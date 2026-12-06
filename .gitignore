@@ -1,9 +1,28 @@
+# Big Data
+/data/
+/snapshot/
+/reports/
+/backup_lakehouse/
+
+# Secrets
+.env
+
+# Archives et fichiers generes
+*.json.gz
+*.parquet
+*.crc
+*.jar
+*.zip
+
+# Python
 __pycache__/
 *.pyc
 .venv/
-venv/
-.env
-.idea/
-.vscode/
-*.log
-.DS_Store
+
+# Spark
+.ivy2/
+spark-warehouse/
+checkpoints/
+
+# MinIO
+mc.exe
