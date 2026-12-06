@@ -53,7 +53,10 @@ services:
   # ==========================================
 
   spark:
-    image: apache/spark:3.5.3-scala2.12-java17-python3-ubuntu
+    build:
+      context: .
+      dockerfile: Dockerfile.spark
+    image: il-05-spark:3.5.3
     container_name: github-spark
     working_dir: /app
 
