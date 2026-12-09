@@ -1,0 +1,5 @@
+# Scripts shell et Dockerfiles en fins de ligne Unix (sinon bash echoue sous Windows)
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.py text eol=lf
+*.yml text eol=lf

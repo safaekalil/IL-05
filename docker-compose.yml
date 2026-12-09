@@ -43,6 +43,55 @@ x-spark-config: &spark-config
     - ./reports:/app/reports
     - spark-ivy-cache:/root/.ivy2
 
+x-airflow-common: &airflow-common
+  build:
+    context: ./airflow
+    dockerfile: Dockerfile
+
+  image: il05-airflow:2.10.5
+
+  environment: &airflow-environment
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "postgresql+psycopg2://${POSTGRES_USER:-il05}:${POSTGRES_PASSWORD:-il05}@postgres:5432/airflow"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: UTC
+    AIRFLOW__CORE__PARALLELISM: "4"
+    AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "30"
+    AIRFLOW__WEBSERVER__SECRET_KEY: "${AIRFLOW_SECRET_KEY:-il05-airflow-secret}"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "false"
+    AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session"
+
+    # Memes variables que les conteneurs Spark des etapes 1 a 3
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    AWS_ACCESS_KEY_ID: "${MINIO_ROOT_USER:?Definis MINIO_ROOT_USER dans .env}"
+    AWS_SECRET_ACCESS_KEY: "${MINIO_ROOT_PASSWORD:?Definis MINIO_ROOT_PASSWORD dans .env}"
+    AWS_REGION: us-east-1
+    MINIO_ENDPOINT: http://minio:9000
+    SPARK_MASTER: "local[2]"
+    SPARK_DRIVER_MEMORY: "2g"
+    IL05_HADOOP_AWS: "3.3.4"
+    RUN_HUDI_TESTS: "1"
+
+    # Zone de restitution et tableau de bord (etape 4)
+    IL05_GOLD_DB_HOST: postgres
+    IL05_GOLD_DB_NAME: il05_gold
+    IL05_GOLD_DB_USER: "${POSTGRES_USER:-il05}"
+    IL05_GOLD_DB_PASSWORD: "${POSTGRES_PASSWORD:-il05}"
+    SUPERSET_URL: http://superset:8088
+    SUPERSET_ADMIN_USER: "${SUPERSET_ADMIN_USER:-admin}"
+    SUPERSET_ADMIN_PASSWORD: "${SUPERSET_ADMIN_PASSWORD:-admin}"
+
+    PYTHONUNBUFFERED: "1"
+    TZ: UTC
+
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - airflow-logs:/opt/airflow/logs
+    - ./scripts:/app/scripts
+    - ./data:/app/data
+    - ./reports:/app/reports
+    - airflow-ivy-cache:/root/.ivy2
+
 services:
 
   # ============================================
@@ -325,8 +374,159 @@ services:
 
         mc ls lake/github-lakehouse/
 
+  # ============================================
+  # 10. POSTGRESQL - ETUDIANT 4
+  # Metadonnees Airflow et Superset + zone de restitution Gold
+  # ============================================
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: github-postgres
+
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-il05}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-il05}"
+      POSTGRES_DB: postgres
+
+    ports:
+      - "127.0.0.1:5432:5432"
+
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+    restart: unless-stopped
+
+  # ============================================
+  # 11. AIRFLOW - ETUDIANT 4
+  # ============================================
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: github-airflow-init
+
+    command:
+      - bash
+      - -ec
+      - |
+        airflow db migrate
+        airflow users create \
+          --username "$${AIRFLOW_ADMIN_USER}" \
+          --password "$${AIRFLOW_ADMIN_PASSWORD}" \
+          --firstname IL05 --lastname Admin \
+          --role Admin --email admin@il05.local \
+          || echo "Utilisateur Airflow deja present"
+        echo "Airflow initialise."
+
+    environment:
+      <<: *airflow-environment
+      AIRFLOW_ADMIN_USER: "${AIRFLOW_ADMIN_USER:-admin}"
+      AIRFLOW_ADMIN_PASSWORD: "${AIRFLOW_ADMIN_PASSWORD:-admin}"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: github-airflow-webserver
+
+    command: ["airflow", "webserver"]
+
+    ports:
+      - "8080:8080"
+
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: github-airflow-scheduler
+
+    command: ["airflow", "scheduler"]
+
+    # Le scheduler execute les taches (LocalExecutor). Il demarre apres le
+    # premier passage du conteneur "pipeline" pour ne jamais ecrire dans
+    # Kafka ou MinIO en meme temps que lui ; le DAG saute ensuite les
+    # etapes deja validees et enchaine les etapes 3 et 4.
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      pipeline:
+        condition: service_completed_successfully
+
+    restart: unless-stopped
+
+  # ============================================
+  # 12. SUPERSET - TABLEAU DE BORD (ETUDIANT 4)
+  # ============================================
+
+  superset:
+    build:
+      context: ./superset
+      dockerfile: Dockerfile
+
+    image: il05-superset:4.1.2
+    container_name: github-superset
+
+    command: ["bash", "/app/il05/bootstrap.sh"]
+
+    environment:
+      SUPERSET_CONFIG_PATH: /app/il05/superset_config.py
+      SUPERSET_SECRET_KEY: "${SUPERSET_SECRET_KEY:-il05-superset-secret-a-changer}"
+      SUPERSET_ADMIN_USER: "${SUPERSET_ADMIN_USER:-admin}"
+      SUPERSET_ADMIN_PASSWORD: "${SUPERSET_ADMIN_PASSWORD:-admin}"
+      POSTGRES_USER: "${POSTGRES_USER:-il05}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-il05}"
+      POSTGRES_HOST: postgres
+      SUPERSET_DB_NAME: superset
+
+    ports:
+      - "8088:8088"
+
+    volumes:
+      - ./superset:/app/il05:ro
+
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8088/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+    restart: unless-stopped
+
 # ==============================================
-# 10. VOLUMES PERSISTANTS
+# 13. VOLUMES PERSISTANTS
 # ==============================================
 
 volumes:
@@ -338,4 +538,13 @@ volumes:
     driver: local
 
   spark-ivy-cache:
+    driver: local
+
+  postgres-data:
+    driver: local
+
+  airflow-logs:
+    driver: local
+
+  airflow-ivy-cache:
     driver: local
