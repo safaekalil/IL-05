@@ -1,0 +1,7 @@
+# Dependances des taches du pipeline executees par Airflow
+# (memes versions que requirements.txt a la racine du projet)
+requests
+kafka-python
+pyspark==3.5.3
+numpy==1.26.4
+setuptools==75.8.2
